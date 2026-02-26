@@ -1,0 +1,564 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using UnityEngine;
+using System.Threading.Tasks;
+
+[RequireComponent(typeof(Rigidbody))]
+public class RobotController : MonoBehaviour
+{
+    // wheel colliders
+    [SerializeField] private WheelCollider WheelColliderFrontLeft;
+    [SerializeField] private WheelCollider WheelColliderFrontRight;
+    [SerializeField] private WheelCollider WheelColliderBackLeft;
+    [SerializeField] private WheelCollider WheelColliderBackRight;
+    // transforms for the wheels
+    [SerializeField] private Transform TransformWheelFrontLeft;
+    [SerializeField] private Transform TransformWheelFrontRight;
+    [SerializeField] private Transform TransformWheelBackLeft;
+    [SerializeField] private Transform TransformWheelBackRight;
+
+    // transforms for the sensors
+    [SerializeField] private Transform RaycastSensorFront;
+    [SerializeField] private Transform RaycastSensorLeft;
+    [SerializeField] private Transform RaycastSensorRight;
+    [SerializeField] private Transform EulerAnglesSensor;
+
+    // Motor and steering parameters
+    private float maxMotorTorque = 300f; // Enough torque to drive, not fly
+    private float maxSteerAngle = 45f; 
+    private float brakeTorque = 3000f;
+    
+    // Sensor parameters
+    private float sensorLength = 25f; 
+    private float sideSensorLength = 20f; 
+    private float sideSensorAngle = 50f; // Wider angle
+    
+    // PID controller for steering
+    private float steeringKp = 6.0f; // High force required
+    private float steeringKd = 1.2f;
+    private float steeringKi = 0.2f;
+    private float previousError = 0f;
+    private float integralError = 0f;
+    
+    // Speed control
+    private float targetSpeed = 6f; // Reduced for gentle start
+    private float currentSpeed = 0f;
+    private float minSpeed = 3f; 
+    private float maxSpeed = 10f;
+    
+    // Obstacle detection
+    private bool obstacleDetected = false;
+    private float obstacleAvoidanceDistance = 8f; // Balanced distance
+    
+    // Track detection
+    private bool onTrack = true;
+    private bool leftOnTrack = false;
+    private bool rightOnTrack = false;
+    private float trackCenterOffset = 0f;
+
+
+    private Rigidbody rb;
+    
+    // Shared sensor data for steering logic
+    private float currentLeftDist = 0f;
+    private float currentRightDist = 0f;
+
+    [ContextMenu("Auto Assign References")]
+    private void AutoAssignReferences()
+{
+    //  Rigidbody
+    rb = GetComponent<Rigidbody>();
+
+    //  Wheel Colliders 
+    
+    WheelCollider[] colliders = GetComponentsInChildren<WheelCollider>();
+    foreach (WheelCollider wc in colliders)
+    {
+        // Use InverseTransformPoint to get the position relative to the RobotController root
+        
+        Vector3 p = transform.InverseTransformPoint(wc.transform.position);
+
+        if (p.z > 0 && p.x < 0) WheelColliderFrontLeft = wc;
+        else if (p.z > 0 && p.x > 0) WheelColliderFrontRight = wc;
+        else if (p.z < 0 && p.x < 0) WheelColliderBackLeft = wc;
+        else if (p.z < 0 && p.x > 0) WheelColliderBackRight = wc;
+    }
+
+    if (WheelColliderFrontLeft == null || WheelColliderFrontRight == null || 
+        WheelColliderBackLeft == null || WheelColliderBackRight == null)
+    {
+        Debug.LogError("RobotController: One or more WheelColliders were not found! Please check child objects or assign manually in Inspector.");
+    }
+
+    // Wheel Visual Transforms
+    Transform[] allTransforms = GetComponentsInChildren<Transform>();
+
+    TransformWheelFrontLeft  = FindClosestWheelMesh(WheelColliderFrontLeft, allTransforms);
+    TransformWheelFrontRight = FindClosestWheelMesh(WheelColliderFrontRight, allTransforms);
+    TransformWheelBackLeft   = FindClosestWheelMesh(WheelColliderBackLeft, allTransforms);
+    TransformWheelBackRight  = FindClosestWheelMesh(WheelColliderBackRight, allTransforms);
+
+    // Sensors 
+    foreach (Transform t in allTransforms)
+    {
+        if (t.name == "RaycastSensorFront") RaycastSensorFront = t;
+        else if (t.name == "RaycastSensorLeft") RaycastSensorLeft = t;
+        else if (t.name == "RaycastSensorRight") RaycastSensorRight = t;
+        else if (t.name == "EulerAnglesSensor") EulerAnglesSensor = t;
+    }
+}
+
+private Transform FindClosestWheelMesh(WheelCollider wc, Transform[] transforms)
+{
+    if (wc == null) return null;
+
+    Transform closest = null;
+    float minDist = float.MaxValue;
+
+    foreach (Transform t in transforms)
+    {
+        if (t == transform) continue;
+        if (t == wc.transform) continue; // Ignore the collider's own transform!
+
+        float d = Vector3.Distance(wc.transform.position, t.position);
+        if (d < minDist)
+        {
+            minDist = d;
+            closest = t;
+        }
+    }
+    return closest;
+}
+
+
+
+    private void Start()
+    {
+        AutoAssignReferences();
+        
+        // Configure Rigidbody physics
+        ConfigureRigidbody();
+        
+        // Configure wheel colliders
+        ConfigureWheelColliders();
+        
+        // Orient sensors for optimal track detection
+        ConfigureSensors();
+    }
+
+    private void ConfigureRigidbody()
+    {
+        if (rb != null)
+        {
+            rb.centerOfMass = new Vector3(0, -0.5f, 0);
+            rb.useGravity = true;
+            rb.interpolation = RigidbodyInterpolation.Interpolate;
+            rb.collisionDetectionMode = CollisionDetectionMode.Continuous;
+        }
+    }
+
+    private void ConfigureWheelColliders()
+    {
+        // Set up wheel friction for better handling
+        WheelFrictionCurve forwardFriction = new WheelFrictionCurve();
+        forwardFriction.extremumSlip = 0.4f;
+        forwardFriction.extremumValue = 1f;
+        forwardFriction.asymptoteSlip = 0.8f;
+        forwardFriction.asymptoteValue = 0.5f;
+        forwardFriction.stiffness = 2f;
+
+        WheelFrictionCurve sidewaysFriction = new WheelFrictionCurve();
+        sidewaysFriction.extremumSlip = 0.3f;
+        sidewaysFriction.extremumValue = 1f;
+        sidewaysFriction.asymptoteSlip = 0.6f;
+        sidewaysFriction.asymptoteValue = 0.75f;
+        sidewaysFriction.stiffness = 2.5f;
+
+        // Apply to all wheels with proper physics settings
+        WheelCollider[] wheels = { WheelColliderFrontLeft, WheelColliderFrontRight, 
+                                   WheelColliderBackLeft, WheelColliderBackRight };
+        foreach (var wheel in wheels)
+        {
+            if (wheel != null)
+            {
+                wheel.radius = 0.4f; // Increased from 0.3f
+                wheel.suspensionDistance = 0.3f; // Increased from 0.2f
+                wheel.forwardFriction = forwardFriction;
+                wheel.sidewaysFriction = sidewaysFriction;
+            }
+        }
+    }
+
+    private void ConfigureSensors()
+    {
+        // TILT DOWN 
+        if (RaycastSensorFront != null)
+        {
+            RaycastSensorFront.localRotation = Quaternion.Euler(20, 0, 0);
+        }
+        
+        if (RaycastSensorLeft != null)
+        {
+            RaycastSensorLeft.localRotation = Quaternion.Euler(25, -sideSensorAngle, 0);
+        }
+        if (RaycastSensorRight != null)
+        {
+            RaycastSensorRight.localRotation = Quaternion.Euler(25, sideSensorAngle, 0);
+        }
+    }
+
+    private void FixedUpdate()
+    {
+        // Calculate steering and motor control
+        // Note: ProcessSensors calls CalculateSteering internally or stores data.
+        // But here we need to change the flow slightly to pass data.
+        // Actually, let's make ProcessSensors set class-level variables for distances.
+        ProcessSensors(); // Sets shared vars
+        
+        float steerAngle = CalculateSteering();
+        float motorTorque = CalculateMotorTorque();
+        
+        // Apply controls to wheels
+        ApplyWheelControls(steerAngle, motorTorque);
+        
+        // Update visual wheel transforms
+        UpdateWheelVisuals();
+    }
+    
+
+    private void ProcessSensors()
+    {
+        if (RaycastSensorFront == null || RaycastSensorLeft == null || RaycastSensorRight == null)
+        {
+            obstacleDetected = false;
+            onTrack = true;
+            trackCenterOffset = 0f;
+            return;
+        }
+
+        RaycastHit hitFront, hitLeft, hitRight;
+        
+        // Front sensor - detect obstacles and track ahead
+        bool frontHit = Physics.Raycast(RaycastSensorFront.position, RaycastSensorFront.forward, 
+                                        out hitFront, sensorLength);
+        
+        // Left sensor - detect left track boundary
+        bool leftHit = Physics.Raycast(RaycastSensorLeft.position, RaycastSensorLeft.forward, 
+                                       out hitLeft, sideSensorLength);
+        
+        // Right sensor - detect right track boundary
+        bool rightHit = Physics.Raycast(RaycastSensorRight.position, RaycastSensorRight.forward, 
+                                        out hitRight, sideSensorLength);
+
+        // FILTER: Intelligent Surface Detection
+        
+        
+        if (leftHit && IsTrackSurface(hitLeft.collider) && hitLeft.normal.y > 0.5f) 
+            leftHit = false;
+            
+        if (rightHit && IsTrackSurface(hitRight.collider) && hitRight.normal.y > 0.5f) 
+            rightHit = false;
+
+        // Debug visualization
+        // Debug.DrawRay(RaycastSensorFront.position, RaycastSensorFront.forward * sensorLength, 
+        //              frontHit ? Color.red : Color.green);
+        // // Red = Wall/Grass (Avoid), Blue = Open/Road (Safe)
+        // Debug.DrawRay(RaycastSensorLeft.position, RaycastSensorLeft.forward * sideSensorLength, 
+        //              leftHit ? Color.red : Color.blue);
+        // Debug.DrawRay(RaycastSensorRight.position, RaycastSensorRight.forward * sideSensorLength, 
+        //              rightHit ? Color.red : Color.blue);
+
+        // Detect obstacles
+        obstacleDetected = false;
+        if (frontHit && hitFront.collider.transform.root != transform && hitFront.distance < obstacleAvoidanceDistance)
+        {
+            string hitName = hitFront.collider.gameObject.name.ToLower();
+            
+            // Allow debugging to see what we are hitting
+            // Debug.Log("Sensor Hit: " + hitName);
+
+            if (hitName.Contains("wall") ||
+                hitName.Contains("barrier") ||
+                hitName.Contains("obstacle") ||
+                !IsTrackSurface(hitFront.collider))
+            {
+                obstacleDetected = true;
+            }
+        }
+
+        // Calculate track center offset based on side sensors
+        float leftDistance = leftHit ? hitLeft.distance : sideSensorLength;
+        float rightDistance = rightHit ? hitRight.distance : sideSensorLength;
+        
+        // Store for steering logic
+        currentLeftDist = leftDistance;
+        currentRightDist = rightDistance;
+        
+        // Determine if we're on track (Check Left, Right, AND Front)
+        onTrack = IsOnTrack(leftHit, rightHit, frontHit, hitLeft, hitRight, hitFront);
+        
+        // Calculate offset from track center
+        trackCenterOffset = CalculateTrackOffset(leftDistance, rightDistance, leftHit, rightHit);
+        
+        // Adjust speed based on conditions
+        AdjustTargetSpeed(frontHit, hitFront);
+    }
+
+    private bool IsOnTrack(bool leftHit, bool rightHit, bool frontHit, RaycastHit hitLeft, RaycastHit hitRight, RaycastHit hitFront)
+    {
+        // Check if at least one sensor detects the track
+        leftOnTrack = leftHit && IsTrackSurface(hitLeft.collider);
+        rightOnTrack = rightHit && IsTrackSurface(hitRight.collider);
+        
+        // Also check Front - crucial if side sensors are wide/off
+        bool frontOnTrack = frontHit && IsTrackSurface(hitFront.collider);
+        
+        return leftOnTrack || rightOnTrack || frontOnTrack;
+    }
+
+    private bool IsTrackSurface(Collider collider)
+{
+    if (collider == null) return false;
+
+    string name = collider.gameObject.name.ToLower();
+
+    // Blacklist terrain explicitly
+    if (name.Contains("terrain") || name.Contains("ground") || name.Contains("grass")) return false;
+
+    // SAFE: no CompareTag calls
+    return name.Contains("road") ||
+           name.Contains("track") ||
+           name.Contains("lane") ||
+           name.Contains("path") ||
+           name.Contains("turn");
+}
+
+
+    private float CalculateTrackOffset(float leftDist, float rightDist, bool leftHit, bool rightHit)
+    {
+        // If both sensors detect track boundaries, calculate center offset
+        if (leftHit && rightHit)
+        {
+            // Positive offset means robot is too far right, negative means too far left
+            return (rightDist - leftDist) * 1.0f; // Removed dampening for sharper reaction
+        }
+        // If only left sensor hits, we're drifting left (Left Wall detected)
+        else if (leftHit && !rightHit)
+        {
+            return 15f; // MAX Steer Right
+        }
+        // If only right sensor hits, we're drifting right (Right Wall detected)
+        else if (!leftHit && rightHit)
+        {
+            return -15f; // MAX Steer Left
+        }
+        // If neither sensor hits, maintain current direction
+        return trackCenterOffset * 0.9f; // Gradually reduce offset
+    }
+
+    private void AdjustTargetSpeed(bool frontHit, RaycastHit hitFront)
+    {
+        // Get current velocity
+        if (rb != null)
+        {
+            currentSpeed = rb.linearVelocity.magnitude;
+        }
+
+        // SAFETY: If we fell off the world, stop trying to drive
+        if (transform.position.y < -1f)
+        {
+            targetSpeed = 0f;
+            return;
+        }
+
+        // Base speed on track conditions
+        if (!onTrack)
+        {
+            targetSpeed = 0f; // STOP if we lost the track!
+        }
+        if (obstacleDetected)
+        {
+             // 1. END OF ROAD / IMPACT IMMINENT
+             if (frontHit && hitFront.distance < 8f)
+             {
+                 targetSpeed = 0f;
+             }
+             // 2. DEAD END (No road on sides)
+             else if (!leftOnTrack && !rightOnTrack)
+             {
+                 targetSpeed = 0f;
+             }
+             // 3. OBSTACLE (Box/Wall far away)
+             else if (frontHit && hitFront.distance > 6f)
+             {
+                 targetSpeed = 3f; // Swerve
+             }
+             else
+             {
+                 targetSpeed = -3f; // Too close, Reverse
+             }
+        }
+        else if (frontHit && hitFront.distance < 18f)
+        {
+            // Approaching turn - Look 18m ahead
+            // Slow down proportional to distance
+            targetSpeed = Mathf.Lerp(minSpeed, maxSpeed, hitFront.distance / 18f);
+        }
+        else if (Mathf.Abs(trackCenterOffset) > 1.5f)
+        {
+            // Off-center - reduce speed for better control
+            targetSpeed = maxSpeed * 0.7f;
+        }
+        else
+        {
+            // Clear track ahead - reset speed
+            targetSpeed = maxSpeed;
+        }
+        
+        // SLOPE LOGIC: Safe Boost & Downhill Brake
+        float pitch = transform.eulerAngles.x;
+        if (pitch > 270f && pitch < 355f) 
+        {
+            targetSpeed *= 1.3f; // Gentle boost for Uphill
+        }
+        else if (pitch > 10f && pitch < 90f)
+        {
+            targetSpeed = 3f; // Force CRAWL speed on downhills to prevent running off
+        }
+        
+        if (EulerAnglesSensor != null)
+        {
+             // simplified slope check 
+        }
+    }
+
+    private float CalculateSteering()
+    {
+        // PID controller for smooth steering
+        // FIXED: Removed negative sign.
+        // If trackCenterOffset is Positive (RightDist > LeftDist, meaning we are on Left),
+        //We want Positive Steering (Turn Right).
+        float error = trackCenterOffset; 
+        
+        // Proportional term
+        float pTerm = steeringKp * error;
+        
+        // Derivative term (rate of change of error)
+        float dTerm = steeringKd * (error - previousError);
+        
+        // Integral term (accumulated error)
+        integralError += error * Time.fixedDeltaTime;
+        integralError = Mathf.Clamp(integralError, -5f, 5f); // Prevent integral windup
+        float iTerm = steeringKi * integralError;
+        
+        // Calculate steering angle
+        float steerAngle = pTerm + dTerm + iTerm;
+        
+        // Add obstacle avoidance steering
+        if (obstacleDetected)
+        {
+            // NEW LOGIC: Go where the space is!
+            // If we have more space on the left, go Left (-), else go Right (+)
+            if (currentLeftDist > currentRightDist)
+            {
+                steerAngle = -maxSteerAngle; // Swerve Left
+            }
+            else
+            {
+                steerAngle = maxSteerAngle; // Swerve Right
+            }
+        }
+        
+        // Clamp to maximum steering angle
+        steerAngle = Mathf.Clamp(steerAngle, -maxSteerAngle, maxSteerAngle);
+        
+        // Update previous error for next iteration
+        previousError = error;
+        
+        // REMOVED REVERSE STEERING FLIP 
+        // We need normal steering to swerve even if braking
+        
+        return steerAngle;
+    }
+
+    private float CalculateMotorTorque()
+    {
+        // Simple P-Controller for Speed
+        float speedError = targetSpeed - currentSpeed;
+        
+        // If we want to reverse (targetSpeed < 0), currentSpeed (magnitude) is positive, 
+        // so speedError (-8 - 2 = -10) is negative.
+        // We allow negative torque now.
+        
+        float torque = maxMotorTorque * Mathf.Clamp(speedError, -1f, 1f);
+        
+        return torque;
+    }
+
+    private void ApplyWheelControls(float steerAngle, float motorTorque)
+    {
+
+        if (WheelColliderFrontLeft == null || WheelColliderFrontRight == null ||
+            WheelColliderBackLeft == null || WheelColliderBackRight == null)
+        {
+            return; // prevent crash
+        }
+
+        // Apply steering to front wheels
+        WheelColliderFrontLeft.steerAngle = steerAngle;
+        WheelColliderFrontRight.steerAngle = steerAngle;
+        
+        // Apply motor torque to all wheels (AWD for better traction)
+        WheelColliderFrontLeft.motorTorque = motorTorque;
+        WheelColliderFrontRight.motorTorque = motorTorque;
+        WheelColliderBackLeft.motorTorque = motorTorque * 0.8f; // Slightly less to rear
+        WheelColliderBackRight.motorTorque = motorTorque * 0.8f;
+        
+        // Apply braking if needed
+        float brake = 0f;
+        
+        // SUBSUMPTION ALIGNMENT: 
+        
+        
+        if ((targetSpeed < 0.1f && targetSpeed > -0.1f) || !onTrack)
+        {
+            // EMERGENCY STOP / END OF ROAD
+            brake = 10000f; // Freeze the wheels
+        }
+        else if (currentSpeed > targetSpeed + 1f)
+        {
+             // Brake aggressively if we are faster than target
+            brake = brakeTorque * 0.8f;
+        }
+        
+        WheelColliderFrontLeft.brakeTorque = brake;
+        WheelColliderFrontRight.brakeTorque = brake;
+        WheelColliderBackLeft.brakeTorque = brake;
+        WheelColliderBackRight.brakeTorque = brake;
+    }
+
+    private void UpdateWheelVisuals()
+    {
+        // Update each wheel's visual transform
+        UpdateWheelTransform(WheelColliderFrontLeft, TransformWheelFrontLeft);
+        UpdateWheelTransform(WheelColliderFrontRight, TransformWheelFrontRight);
+        UpdateWheelTransform(WheelColliderBackLeft, TransformWheelBackLeft);
+        UpdateWheelTransform(WheelColliderBackRight, TransformWheelBackRight);
+    }
+
+    private void UpdateWheelTransform(WheelCollider wheelCollider, Transform wheelTransform)
+    {
+        if (wheelCollider == null || wheelTransform == null) return;
+        
+        Vector3 position;
+        Quaternion rotation;
+        
+        // Get wheel position and rotation from collider
+        wheelCollider.GetWorldPose(out position, out rotation);
+        
+        // Apply to visual transform
+        wheelTransform.position = position;
+        wheelTransform.rotation = rotation;
+    }
+}
